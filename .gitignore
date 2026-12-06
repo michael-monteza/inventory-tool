@@ -1,0 +1,24 @@
+# Local configuration with secrets (copy includes/config.example.php to includes/config.php)
+includes/config.php
+includes/config - Copy.php
+
+# Private notes / credentials
+account.md
+
+# Runtime data: uploaded scans and generated PDFs
+storage/scans/*
+storage/lifecycle_pdfs/*
+!storage/**/.gitkeep
+
+# Old duplicate copy of the app and stray folder
+/inventory/
+/{assets/
+
+# Spreadsheets that may hold real asset data
+*.xlsx
+
+# OS / editor junk
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

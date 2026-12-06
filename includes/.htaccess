@@ -1,0 +1,2 @@
+# These are PHP includes, not standalone pages — block direct requests.
+Require all denied

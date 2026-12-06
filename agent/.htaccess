@@ -1,0 +1,7 @@
+# The PowerShell script defaults to writing its scan .json output into this
+# same folder (current-directory default). If this folder is ever inside a
+# web server's document root, that output would otherwise be fetchable by
+# anyone with the URL, unauthenticated, and it contains real security
+# telemetry (local admins, service accounts, listening ports, BitLocker/AV
+# status). Block direct access to everything except the script's own docs.
+Require all denied
