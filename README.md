@@ -13,53 +13,340 @@ typography, the Light Orange (`#F16A21`) / Astronaut Navy (`#2D307A`) / Grey
 ## 1. What's included
 
 ```
-serviceit-inventory/
+inventory/
 ├── agent/
-│   └── Collect-MachineInventory.ps1   ← run this on each PC
+│   ├── Collect-MachineInventory.ps1   ← original single-PC collector
+│   ├── pc-discovery.ps1               ← current single-PC collector (+ direct upload)
+│   ├── network-discovery.ps1          ← Nmap subnet sweep (+ direct upload)
+│   └── working-*/                     ← earlier variants of the two scripts
 ├── api/
-│   └── upload_handler.php             ← receives one scan JSON per request
+│   ├── upload_handler.php             ← browser uploads (logged-in session + CSRF)
+│   └── agent_upload.php               ← direct uploads from the agents (X-API-Key)
 ├── assets/                            ← css/js/logo
 ├── includes/                          ← db, auth, shared functions, header/footer
+│   ├── config.example.php             ← copy to config.php and fill in (§2.4)
+│   └── config.php                     ← YOUR settings and secrets — never committed
 ├── sql/
-│   └── schema.sql                     ← import this first
-├── storage/scans/                     ← archived raw scan files (not web-accessible)
-├── install.php                        ← run once, then delete
+│   ├── schema.sql                     ← full schema for a NEW install
+│   └── migration_v2…v6_*.sql          ← only for upgrading an OLD database
+├── maintenance/reset_test_data.sql    ← wipes inventory data (keeps users) — careful
+├── storage/
+│   ├── scans/                         ← archived raw scan files (not web-accessible)
+│   └── lifecycle_pdfs/                ← generated lifecycle PDFs (not web-accessible)
+├── install.php                        ← run once to create the admin login, then delete
+├── login.php / logout.php
 ├── index.php                          ← dashboard
 ├── machines.php / machine_detail.php  ← inventory list + per-machine tabs
-├── employees.php                      ← employee directory & assignment source
+├── network_devices.php                ← devices found by network discovery
+├── assets.php / asset_import.php      ← non-scannable IT assets
+├── employees.php / employee_import.php
+├── lifecycle_*.php                    ← allocation/transfer/return/disposal PDFs
 ├── upload.php                         ← drag-and-drop bulk upload UI
 ├── change_log.php                     ← global audit trail
-└── users.php                          ← admin: manage web app logins
+└── users.php                          ← admin only: manage web app logins
 ```
 
-## 2. Server requirements
+Files that hold secrets or real data are listed in `.gitignore` and are
+**never** in the repository: `includes/config.php`, `account.md`,
+everything under `storage/scans/` and `storage/lifecycle_pdfs/`, and
+`*.xlsx`. A fresh clone therefore will not run until you complete §2.4.
 
-- PHP 8.0+ with `pdo_mysql` extension
-- MySQL 5.7+ / MariaDB 10.3+
-- Apache or Nginx with `.htaccess` support (or equivalent config) — two
-  `.htaccess` files ship inside `includes/` and `storage/` to block direct
-  access to those folders; if you're on Nginx, add matching `location` blocks
-  that return 403 for `/includes/` and `/storage/`.
+## 2. Installation & configuration (full guide)
 
-## 3. Setup
+This walks through a complete install, from an empty Windows PC or Linux
+server to a working login, with direct agent uploads enabled. Steps marked
+**(production)** can be skipped on a local development PC.
 
-1. **Upload the files** to your web root (e.g. `/var/www/inventory`).
-2. **Create the database:**
-   ```bash
-   mysql -u root -p < sql/schema.sql
+### 2.1 Server requirements
+
+| Component | Version | Notes |
+|---|---|---|
+| PHP | 8.0+ (tested on 8.4) | Extensions: `pdo_mysql` (required), `mbstring`, `iconv`, `simplexml` (DxDiag + Excel import), `zip` (`.xlsx` import/export; CSV works without it) |
+| MySQL / MariaDB | MySQL 5.7+ / MariaDB 10.3+ | `utf8mb4` |
+| Web server | Apache 2.4 with `AllowOverride All` | `.htaccess` files in `includes/`, `storage/` and `agent/` block direct access. On Nginx, see §2.9. |
+| Composer / Node | **not needed** | No third-party PHP or JS libraries. |
+
+On Windows the simplest stack is **XAMPP** (Apache + MariaDB + PHP in one
+installer). XAMPP ships with all the extensions above; to confirm, open
+`C:\xampp\php\php.ini` and check that these lines are present and **not**
+commented out with `;`:
+
+```ini
+extension=pdo_mysql
+extension=mbstring
+extension=zip
+```
+
+Restart Apache from the XAMPP Control Panel after any `php.ini` change.
+
+### 2.2 Get the code onto the server
+
+```powershell
+cd C:\xampp\htdocs\2026
+git clone https://github.com/michael-monteza/inventory-tool.git inventory
+```
+
+(The repository is private: sign in to GitHub when Git asks, or use a
+personal access token.) On Linux, clone into your web root instead, e.g.
+`/var/www/html/inventory`.
+
+The folder you clone into decides the URL. With the command above the app
+is at `http://localhost/2026/inventory/` (or `http://localhost:81/...` if
+your Apache listens on port 81). You will put that same path into
+`APP_BASE_URL` in §2.4.
+
+**Linux only:** let the web server write the two storage folders:
+
+```bash
+sudo chown -R www-data:www-data storage/
+sudo chmod -R 750 storage/
+```
+
+On Windows/XAMPP nothing is needed; Apache can already write there.
+
+### 2.3 Create the database and a dedicated database user
+
+`sql/schema.sql` creates the `serviceit_inventory` database and **every**
+table (it already includes everything from migrations v2–v6, so do **not**
+run the migration files on a new install).
+
+**Windows / XAMPP** (from the project folder):
+
+```powershell
+C:\xampp\mysql\bin\mysql.exe -u root -p < sql\schema.sql
+```
+
+(Press Enter at the password prompt if your XAMPP root has no password.)
+Or in **phpMyAdmin** (`http://localhost/phpmyadmin`) → **Import** → choose
+`sql/schema.sql` → **Go**.
+
+**Linux:**
+
+```bash
+mysql -u root -p < sql/schema.sql
+```
+
+Then create a database user that can only touch this one database. Don't
+run the app as `root`. In the MySQL client or phpMyAdmin's **SQL** tab:
+
+```sql
+CREATE USER 'inventory_app'@'localhost' IDENTIFIED BY 'a-long-random-password';
+GRANT SELECT, INSERT, UPDATE, DELETE ON serviceit_inventory.* TO 'inventory_app'@'localhost';
+FLUSH PRIVILEGES;
+```
+
+Generate the password rather than inventing one (PowerShell):
+
+```powershell
+-join ((48..57) + (65..90) + (97..122) | Get-Random -Count 24 | ForEach-Object {[char]$_})
+```
+
+> **Upgrading an existing install?** Don't import `schema.sql` again. That
+> would fail on existing tables. Run only the migration files newer than
+> your database, in order (`migration_v2_security.sql` →
+> `migration_v6_lifecycle_documents.sql`). Each one says what it adds, and
+> a "Duplicate column" or "Table already exists" error just means that
+> piece is already applied. **Back up first:**
+> `mysqldump -u root -p serviceit_inventory > backup.sql`
+
+### 2.4 Create `includes/config.php` (DB connection + secrets)
+
+The app reads every setting and secret from `includes/config.php`. It is
+not in the repository; create it from the template:
+
+```powershell
+Copy-Item includes\config.example.php includes\config.php
+```
+
+```bash
+cp includes/config.example.php includes/config.php   # Linux
+```
+
+Then edit `includes/config.php`:
+
+| Setting | What to put there |
+|---|---|
+| `DB_HOST` | `localhost`, or the DB server's host name / IP. Add a port with `127.0.0.1;port=3307` if MySQL isn't on 3306. |
+| `DB_NAME` | `serviceit_inventory` (the name `schema.sql` creates) |
+| `DB_USER` / `DB_PASS` | The dedicated user and password from §2.3 |
+| `DB_CHARSET` | Leave as `utf8mb4` |
+| `AGENT_API_KEY` | Shared secret for agent direct uploads (§2.6). Leave it as `CHANGE_ME_TO_A_RANDOM_SECRET` to keep `api/agent_upload.php` **disabled**. |
+| `APP_BASE_URL` | URL path to the app with leading **and** trailing slash, e.g. `/2026/inventory/` or `/inventory/`. If this is wrong, CSS doesn't load and logins redirect to a 404. |
+| `APP_NAME` | Name shown in page titles |
+| `SCAN_ARCHIVE_DIR` | Where raw scans are archived. Default `storage/scans`. May point outside the web root. |
+| `MAX_UPLOAD_BYTES` | Max size of one scan file (default 5 MB) |
+| `date_default_timezone_set` | Your time zone (default `Asia/Manila`) |
+| `display_errors` | Keep `'0'`. Set `'1'` only while debugging locally; it would show file paths and SQL errors to users. |
+
+**Protect the file.** It holds the DB password and the agent key:
+- It is already in `.gitignore`. Never commit it, and never paste it into
+  tickets or chat. Keep copies (like `config - Copy.php`) out of the web
+  root.
+- `includes/.htaccess` stops Apache from serving it directly.
+- On Linux: `chmod 640 includes/config.php` and owner `root:www-data`.
+
+**Check the connection:** open `http://localhost/<APP_BASE_URL>login.php`.
+If you see *"Database connection failed. Check includes/config.php
+credentials."*, the host, user, password or database name is wrong, or
+MySQL isn't running (start it in the XAMPP Control Panel).
+
+### 2.5 Create the first admin login (authentication)
+
+Logins are stored in the `users` table with bcrypt password hashes
+(`password_hash()`); no passwords are hard-coded anywhere.
+
+1. Browse to `http://localhost/<APP_BASE_URL>install.php` and click
+   **Create Admin Account**. This only works while the `users` table is
+   empty.
+2. The page shows username `admin` and a random password **once**. Save it
+   in your password manager.
+3. **Delete `install.php`** (or move it out of the web root).
+4. Log in at `login.php`, open **Users** and create a named account for
+   each person. Then stop using the shared `admin` account day to day.
+
+**Roles:**
+
+| Role | Can do |
+|---|---|
+| `admin` | Everything, including the **Users** page (create, disable, reset logins) |
+| `technician` | All inventory pages, uploads, imports, lifecycle documents |
+| `viewer` | Currently the same as technician except **Users**. The app does not yet enforce read-only access, so give this role only to people you trust to edit. |
+
+Inactive users (`is_active = 0`) cannot log in. Sessions use PHP's
+built-in session cookie (HttpOnly, strict mode). Forms that change data
+inside the app carry a CSRF token. The login and install forms don't.
+
+**Forgot the admin password?** If no other admin can reset it from
+**Users**, set a new hash directly from the server's command line (run in
+the project folder; replace the password):
+
+```powershell
+C:\xampp\php\php.exe -r "require 'includes/db.php'; db()->prepare('UPDATE users SET password_hash=?, is_active=1 WHERE username=?')->execute([password_hash('NewStrongPassword!', PASSWORD_DEFAULT), 'admin']); echo 'done';"
+```
+
+Clear your PowerShell history afterwards (`Clear-History`), since the
+password was on the command line.
+
+### 2.6 Agent API key (direct uploads from the PowerShell scripts)
+
+Browser uploads (**Upload Scans** page) use the normal login. The agent
+scripts can't log in, so `api/agent_upload.php` instead checks an
+`X-API-Key` header against `AGENT_API_KEY`. Skip this section if you'll
+only ever drag files into the browser.
+
+1. **Generate a key** (64 hex characters):
+   ```powershell
+   -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Max 256) })
    ```
-3. **Create a dedicated MySQL user** (least privilege) and grant it access to
-   `serviceit_inventory` only, then edit `includes/config.php` with those
-   credentials.
-4. **Run `install.php` once** in your browser (e.g.
-   `https://yourserver/inventory/install.php`). It creates the default
-   `admin` account and shows you a randomly generated password **once**.
-   Write it down, then **delete `install.php`** (or move it outside the web
-   root) — it refuses to run again once a user exists, but there's no reason
-   to leave it reachable.
-5. Log in at `login.php`, go to **Users**, and create named accounts for your
-   technicians (the shared `admin` account is a bootstrap account, not meant
-   for daily use).
+   or `openssl rand -hex 32` on Linux.
+2. **Server:** put it in `includes/config.php`:
+   ```php
+   define('AGENT_API_KEY', 'paste-the-64-hex-characters-here');
+   ```
+   While the value is empty or `CHANGE_ME_TO_A_RANDOM_SECRET`, the endpoint
+   answers `503` and stays disabled.
+3. **Agents:** the scripts in the repository ship with the placeholder
+   `CHANGE_ME_TO_A_RANDOM_SECRET` as the `-ApiKey` default, so the real key
+   never lands in Git. Give the agents the key in **one** of these ways:
+   - Pass it on each run (best; nothing stored in the script):
+     ```powershell
+     .\pc-discovery.ps1 -ApiKey "<key>" -ServerUrl "https://yourserver/inventory/api/agent_upload.php"
+     ```
+   - Or edit the `[string]$ApiKey = "..."` default in **your deployed copy**
+     of the script, not the copy in this repository.
+   - `Collect-MachineInventory.ps1` asks for the key interactively if it
+     still has the placeholder; `pc-discovery.ps1` and
+     `network-discovery.ps1` do **not**, and their upload will fail with
+     `401` unless you pass `-ApiKey`.
+4. **Test it.** The upload should print *"Upload completed"*. A `401`
+   means the keys differ, and a `503` means the server key is still the
+   placeholder. Rejected attempts are written to the PHP/Apache error log
+   with the caller's IP address.
+
+**Rotating the key** (a laptop with the script was lost, someone left): set
+a new value in `config.php` and redeploy or re-pass it to the agents. The
+old key stops working immediately.
+
+This is a single shared secret, so treat it as a deterrent, not real
+security: restrict `api/agent_upload.php` to your IT subnet/VPN and use
+HTTPS (§2.8).
+
+### 2.7 Prepare the PCs that run the agents
+
+- **Windows PowerShell 5.1+**, run **elevated** (Administrator) so patches,
+  BitLocker, TPM and local admin data are fully visible.
+- Allow the script to run for one session:
+  `powershell -ExecutionPolicy Bypass -File .\pc-discovery.ps1 ...`
+- `network-discovery.ps1` needs **Nmap** installed at its default path
+  (`C:\Program Files (x86)\Nmap\` or `C:\Program Files\Nmap\`) from
+  nmap.org. Set the subnets to sweep with
+  `-Subnets "192.168.0.0/24","10.0.0.0/24"`. Only scan networks you are
+  authorized to scan.
+- All agents write their `.json` to `-OutputFolder` (default
+  `C:\serviceitinv`). Keep it **outside** the web root (see §11).
+- Set `-ServerUrl` to your real endpoint. `pc-discovery.ps1` and
+  `network-discovery.ps1` default to the Service IT+ production URL, and
+  `Collect-MachineInventory.ps1` defaults to `http://localhost/...`.
+
+### 2.8 Production hardening checklist **(production)**
+
+- [ ] HTTPS only (valid certificate), then uncomment
+      `ini_set('session.cookie_secure', 1);` in `includes/config.php`.
+- [ ] `install.php` deleted.
+- [ ] Dedicated DB user (not `root`), long random `DB_PASS`.
+- [ ] Real `AGENT_API_KEY` set, or left as the placeholder if agent upload
+      isn't used.
+- [ ] `display_errors` is `'0'`.
+- [ ] `includes/`, `storage/` and `agent/` return **403** in a browser
+      (test `https://yourserver/inventory/includes/config.php`).
+- [ ] Access to the whole app, or at least `upload.php` and `api/`,
+      limited to the IT subnet/VPN.
+- [ ] PHP upload limits large enough for bulk uploads (`php.ini`):
+      `upload_max_filesize = 10M`, `post_max_size = 64M`,
+      `max_file_uploads = 200`.
+- [ ] Regular backups of the database **and** the `storage/` folder (the
+      lifecycle PDFs exist only there).
+- [ ] The default `admin` account has a strong password, and everyone uses
+      named accounts.
+
+### 2.9 Nginx instead of Apache
+
+`.htaccess` files are ignored by Nginx. Add equivalent rules in the
+server block:
+
+```nginx
+location ~ ^/inventory/(includes|storage|agent|sql|maintenance)/ { deny all; return 403; }
+location ~ /\.git { deny all; return 403; }
+location ~ \.php$ { include fastcgi_params; fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+                    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name; }
+```
+
+### 2.10 Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| "Database connection failed…" | Wrong `DB_*` values in `config.php`, or MySQL is stopped. |
+| Login page unstyled, or redirects to a 404 after login | `APP_BASE_URL` doesn't match the folder path (leading and trailing `/` required). |
+| "Invalid username or password, or the account is inactive." | Wrong credentials, or the user has `is_active = 0`. Reset as in §2.5. |
+| Blank page anywhere | A PHP fatal error with `display_errors` off. Check `C:\xampp\apache\logs\error.log` (or `/var/log/apache2/error.log`). |
+| "Invalid or expired form submission (CSRF check failed)" | The session expired or the page was open too long. Reload and retry. |
+| Agent upload `401` / `503` | Key mismatch / server key not set (§2.6). |
+| Agent upload `413` | Scan larger than `MAX_UPLOAD_BYTES`. Raise it and PHP's `post_max_size`. |
+| `.xlsx` import fails, CSV works | The PHP `zip` extension isn't enabled (§2.1). |
+| `config.php` downloadable in a browser | `.htaccess` not honored. Set `AllowOverride All` for the folder (Apache) or add the Nginx rules (§2.9). |
+
+## 3. Quick-start checklist
+
+For someone who has done this before:
+
+1. Clone into the web root (§2.2).
+2. Import `sql/schema.sql` and create a DB user (§2.3).
+3. `copy includes\config.example.php includes\config.php` and set `DB_*`,
+   `APP_BASE_URL` and optionally `AGENT_API_KEY` (§2.4).
+4. Open `install.php`, save the admin password, delete `install.php` (§2.5).
+5. Log in, create named users, and upload a first scan.
+6. Optionally pass `-ApiKey` / `-ServerUrl` to the agents for direct upload
+   (§2.6).
 
 ## 4. Running the PowerShell agent
 
@@ -158,6 +445,8 @@ anything the diff logic didn't explicitly track.
 
 ## 8. Security notes before going to production
 
+See the full checklist in **§2.8**. The essentials:
+
 - Change `DB_PASS` in `includes/config.php`; don't use a root MySQL account.
 - Delete `install.php` after first use.
 - Serve over HTTPS and uncomment the `session.cookie_secure` line in
@@ -242,11 +531,16 @@ either way, so the file is easy to find whether or not you uploaded it.
 
 **Setup required before this works:**
 
+Full step-by-step instructions are in **§2.6**. In short:
+
 1. Generate a random secret and set it in **both** places:
    - `includes/config.php` → `AGENT_API_KEY`
-   - the script's `-ApiKey` parameter default (or paste it in when prompted
-     — if you leave the script's default untouched, it'll ask for the key
-     at upload time instead of silently failing)
+   - the agent, via `-ApiKey "<key>"` on the command line (preferred) or
+     the `-ApiKey` default in your *deployed* copy of the script. The
+     copies in Git keep the `CHANGE_ME_TO_A_RANDOM_SECRET` placeholder.
+     Only `Collect-MachineInventory.ps1` prompts for the key when it still
+     has the placeholder; `pc-discovery.ps1` and `network-discovery.ps1`
+     fail with `401` instead.
 2. Set the script's `-ServerUrl` default to your actual
    `.../api/agent_upload.php` address, e.g.
    `http://192.168.1.10/inventory/api/agent_upload.php`.
